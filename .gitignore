@@ -1,0 +1,6 @@
+# Build output
+/G5 Sensors.app/
+*.o
+*.dSYM/
+
+.DS_Store
