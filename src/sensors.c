@@ -6,13 +6,17 @@
  * - Those others are asked themselves: "force-update" makes a driver measure.
  * - The same request, with a fan's number, makes the fan controller's driver
  *   read that fan's speed. Without it "current-value" is the speed at startup.
- *   It must never be sent together with a target: that would set the fan. */
+ * - A target instead of "force-update" sets the fan. Only tell() does that.
+ * - No driver knows the processors' present speed, so it is timed. */
 #include "sensors.h"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <stdio.h>
 #include <string.h>
+#include <mach/mach_time.h>
+#include <sys/types.h>
+#include <sys/sysctl.h>
 
 enum { SLOW = 5 };      /* updates between two readings of the slow sensors */
 
@@ -117,6 +121,15 @@ static CFTypeRef property(unsigned service, CFStringRef name, CFTypeID type)
     return v;
 }
 
+static void put_number(CFMutableDictionaryRef d, CFStringRef key, long value)
+{
+    CFNumberRef n = CFNumberCreate(NULL, kCFNumberLongType, &value);
+    if (n) {
+        CFDictionarySetValue(d, key, n);
+        CFRelease(n);
+    }
+}
+
 /* Makes a driver measure; `fan` is the fan's number, below 0 for a sensor. */
 static void measure(unsigned service, long fan)
 {
@@ -126,15 +139,73 @@ static void measure(unsigned service, long fan)
     if (!request)
         return;
     CFDictionarySetValue(request, CFSTR("force-update"), kCFBooleanTrue);
-    if (fan >= 0) {
-        CFNumberRef id = CFNumberCreate(NULL, kCFNumberLongType, &fan);
-        if (id) {
-            CFDictionarySetValue(request, CFSTR("control-id"), id);
-            CFRelease(id);
-        }
-    }
+    if (fan >= 0)
+        put_number(request, CFSTR("control-id"), fan);
     IORegistryEntrySetCFProperties(service, request);
     CFRelease(request);
+}
+
+/* Sets a fan, in the controller's unit: rpm, or 255ths of full power. */
+static int tell(unsigned fcu, long fan, long target)
+{
+    CFMutableDictionaryRef request = CFDictionaryCreateMutable(NULL, 0,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    int ok;
+
+    if (!request)
+        return 0;
+    put_number(request, CFSTR("control-id"), fan);
+    put_number(request, CFSTR("target-value"), target);
+    ok = IORegistryEntrySetCFProperties(fcu, request) == KERN_SUCCESS;
+    CFRelease(request);
+    return ok;
+}
+
+/* The target a list of controls names for a fan, below 0 if it has none. */
+static double target_in(CFArrayRef list, long fan)
+{
+    CFIndex i;
+    double id, value;
+
+    for (i = 0; i < length(list); i++) {
+        CFDictionaryRef d = entry(list, i);
+        if (get_number(d, CFSTR("control-id"), &id) && (long)id == fan &&
+                get_number(d, CFSTR("target-value"), &value))
+            return value;
+    }
+    return -1;
+}
+
+/* The processor's speed in MHz, 0 if it cannot be told. An addition that needs the
+ * one before it takes a PowerPC 970 two cycles. An interruption only makes a run
+ * slower, so the fastest of a few is right. All of it takes half a millisecond. */
+static double core_speed(void)
+{
+    double best = 0;
+#if defined(__ppc__) || defined(__ppc64__)
+    enum { RUNS = 8, TURNS = 3500, CYCLES = 16 * 2 };
+    mach_timebase_info_data_t base;
+    int subtype = 0, i;
+    size_t size = sizeof subtype;
+
+    if (sysctlbyname("hw.cpusubtype", &subtype, &size, NULL, 0) || subtype != 100 ||
+            mach_timebase_info(&base) != KERN_SUCCESS)
+        return 0;
+    for (i = 0; i < RUNS; i++) {
+        unsigned long x = 1, turns = TURNS;
+        uint64_t from = mach_absolute_time(), to;
+        double speed;
+#define FOUR "add %0,%0,%0\n\tadd %0,%0,%0\n\tadd %0,%0,%0\n\tadd %0,%0,%0\n\t"
+        __asm__ volatile("mtctr %1\n1:\t" FOUR FOUR FOUR FOUR "bdnz 1b"
+                         : "+r" (x) : "r" (turns) : "ctr");
+#undef FOUR
+        to = mach_absolute_time();
+        speed = (double)TURNS * CYCLES * 1000 / ((double)(to - from) * base.numer / base.denom);
+        if (speed > best)
+            best = speed;
+    }
+#endif
+    return best;
 }
 
 static sensor *find(sensors *s, long id, int fan)
@@ -231,7 +302,7 @@ static double factor(CFDictionaryRef profile, long id)
 
 static void add_sensors(sensors *s)
 {
-    static const char *const types[KINDS] = { "temperature", "", "power", "current", "voltage" };
+    static const char *const types[] = { "temperature", "", "power", "current", "voltage" };
     CFArrayRef list = property(s->plugin, CFSTR("IOHWSensors"), CFArrayGetTypeID());
     CFDictionaryRef profile = property(s->plugin, CFSTR("IOPlatformThermalProfile"),
                                        CFDictionaryGetTypeID());
@@ -246,7 +317,7 @@ static void add_sensors(sensors *s)
         int kind;
         if (!get_number(d, CFSTR("sensor-id"), &id) || !get_text(d, CFSTR("type"), type, sizeof type))
             continue;
-        for (kind = 0; kind < KINDS; kind++) {
+        for (kind = 0; kind <= VOLTAGE; kind++) {
             if (kind != FAN && !strcmp(type, types[kind])) {
                 sensor *n = add(s, (sensor_kind)kind, d, (long)id);
                 if (n && !watched(profile, n->id, &n->limit))
@@ -312,6 +383,93 @@ static void add_fans(sensors *s)
         CFRelease(list);
 }
 
+static double system_speed(const char *name)
+{
+    unsigned char raw[8];
+    size_t size = sizeof raw;
+
+    if (sysctlbyname(name, raw, &size, NULL, 0))
+        return 0;
+    if (size == 4)
+        return *(unsigned int *)(void *)raw / 1e6;
+    return size == 8 ? *(uint64_t *)(void *)raw / 1e6 : 0;
+}
+
+/* What the clock chip sends the processors at full speed, in MHz; 0 if unknown.
+ * The firmware's command for full speed ends with the chip's N and M, and its data
+ * sheet says: crystal * 26.823 * N / M, here divided by 3. */
+static double clock_chip(void)
+{
+    io_iterator_t chips = 0;
+    io_service_t chip;
+    double speed = 0;
+
+    if (IOServiceGetMatchingServices(kIOMasterPortDefault, IOServiceNameMatching("i2c-hwclock"),
+                                     &chips) != KERN_SUCCESS)
+        return 0;
+    while ((chip = IOIteratorNext(chips))) {
+        CFDataRef model = property(chip, CFSTR("compatible"), CFDataGetTypeID());
+        CFDataRef command = property(chip, CFSTR("platform-do-set-frequency-high"), CFDataGetTypeID());
+        CFIndex size = command ? CFDataGetLength(command) : 0;
+        if (model && CFDataGetLength(model) >= 8 && size >= 2 &&
+                !memcmp(CFDataGetBytePtr(model), "cy28508", 8)) {
+            const UInt8 *end = CFDataGetBytePtr(command) + size;
+            if (end[-1])
+                speed = 14.31818 * 26.823 / 3 * end[-2] / end[-1];
+        }
+        if (model)
+            CFRelease(model);
+        if (command)
+            CFRelease(command);
+        IOObjectRelease(chip);
+    }
+    IOObjectRelease(chips);
+    return speed;
+}
+
+static void add_clock(sensors *s, sensor_kind kind, long id, const char *name, const char *brief,
+                      double rated)
+{
+    sensor *n;
+
+    if (s->count == SENSORS_MAX)
+        return;
+    n = &s->list[s->count++];
+    memset(n, 0, sizeof *n);
+    n->kind = kind;
+    n->id = id;                 /* below 0, no driver has such a number */
+    n->rank = (int)-id;
+    n->target = rated;
+    snprintf(n->key, sizeof n->key, "%d %s", (int)kind, name);
+    snprintf(n->name, sizeof n->name, "%s", name);
+    snprintf(n->brief, sizeof n->brief, "%s", brief);
+}
+
+enum { CORE = -1, BUS = -2, REFERENCE = -3 };
+
+/* All processors hang on one clock, so there is one speed for all of them. */
+static void add_clocks(sensors *s)
+{
+    double core = system_speed("hw.cpufrequency"), bus = system_speed("hw.busfrequency");
+    double chip = clock_chip(), whole;
+
+    if (core <= 0 || core_speed() <= 0)
+        return;
+    add_clock(s, SPEED, CORE, "Processor cores", "Core", core);
+    if (bus > 0) {
+        s->ratio = core / bus;
+        add_clock(s, SPEED, BUS, "Processor bus", "Bus", bus);
+        add_clock(s, MULTIPLIER, BUS, "Cores to bus", "Bus", -1);
+    }
+    /* Only believed if it comes out as a whole number. */
+    whole = chip > 0 ? (double)(long)(core / chip + 0.5) : 0;
+    if (whole >= 1 && core / chip > whole * 0.99 && core / chip < whole * 1.01) {
+        s->reference = whole;
+        add_clock(s, SPEED, REFERENCE, "Clock chip", "Clock", core / whole);
+        add_clock(s, MULTIPLIER, REFERENCE, "Cores to clock chip", "Clock", -1);
+    }
+}
+
 int sensors_open(sensors *s)
 {
     int i, j;
@@ -321,6 +479,7 @@ int sensors_open(sensors *s)
     s->fcu = IOServiceGetMatchingService(kIOMasterPortDefault, IOServiceMatching("AppleFCU"));
     add_sensors(s);
     add_fans(s);
+    add_clocks(s);
     for (i = 1; i < s->count; i++) {
         sensor n = s->list[i];
         for (j = i; j > 0 && (s->list[j - 1].kind > n.kind ||
@@ -336,11 +495,15 @@ void sensors_update(sensors *s)
     CFArrayRef list;
     CFIndex i;
     int k;
-    double id, value;
+    double id, value, core = core_speed();     /* before the rest wakes the processor up */
 
     for (k = 0; k < s->count; k++) {
         sensor *n = &s->list[k];
-        if (n->kind == FAN) {
+        if (n->kind == SPEED || n->kind == MULTIPLIER) {
+            double by = n->id == BUS ? s->ratio : n->id == REFERENCE ? s->reference : 1;
+            if (core > 0)
+                set(n, n->kind == SPEED ? core / by : by);
+        } else if (n->kind == FAN) {
             measure(s->fcu, n->id);
         } else if (n->service && s->updates % SLOW == 0) {
             CFNumberRef raw;
@@ -376,6 +539,100 @@ void sensors_update(sensors *s)
     s->updates++;
 }
 
+/* The system's own wish for a fan is kept by the plugin, apart from what the
+ * controller was told. The higher one of it and the user's minimum counts, so
+ * the system can always cool more. */
+static long wanted(CFArrayRef system, const sensor *n)
+{
+    double own = target_in(system, n->id), minimum = n->minimum;
+
+    if (own < 0)
+        return -1;
+    if (n->percent) {
+        own = (long)(own * 255 / 100);
+        minimum = (long)(minimum * 255 / 100);
+    }
+    return (long)(own > minimum ? own : minimum);
+}
+
+int sensors_minimum(sensors *s, sensor *n, double minimum)
+{
+    CFArrayRef system;
+    long target;
+    int ok;
+
+    if (n->kind != FAN)
+        return 0;
+    system = property(s->plugin, CFSTR("IOHWControls"), CFArrayGetTypeID());
+    n->minimum = minimum > 0 ? minimum : 0;
+    target = wanted(system, n);
+    ok = target >= 0 && tell(s->fcu, n->id, target);
+    if (!ok)
+        n->minimum = 0;
+    if (system)
+        CFRelease(system);
+    return ok;
+}
+
+int sensors_default_fans(sensors *s)
+{
+    int i, attempt, failed = 0;
+
+    for (i = 0; i < s->count; i++)
+        s->list[i].minimum = 0;
+    /* The system may change its mind between sending and looking: so three times. */
+    for (attempt = 0; attempt < 3; attempt++) {
+        CFArrayRef system = property(s->plugin, CFSTR("IOHWControls"), CFArrayGetTypeID());
+        CFArrayRef told;
+        for (i = 0; i < s->count; i++) {
+            const sensor *n = &s->list[i];
+            long target = n->kind == FAN ? wanted(system, n) : -1;
+            if (target >= 0)
+                tell(s->fcu, n->id, target);
+        }
+        if (system)
+            CFRelease(system);
+        system = property(s->plugin, CFSTR("IOHWControls"), CFArrayGetTypeID());
+        told = property(s->fcu, CFSTR("control-info"), CFArrayGetTypeID());
+        for (i = failed = 0; i < s->count; i++) {
+            const sensor *n = &s->list[i];
+            long target = n->kind == FAN ? wanted(system, n) : -1;
+            if (n->kind == FAN && (target < 0 || (long)target_in(told, n->id) != target))
+                failed++;
+        }
+        if (system)
+            CFRelease(system);
+        if (told)
+            CFRelease(told);
+        if (!failed)
+            break;
+    }
+    return failed;
+}
+
+void sensors_hold(sensors *s)
+{
+    CFArrayRef system, told;
+    int i, any = 0;
+
+    for (i = 0; i < s->count; i++)
+        any |= s->list[i].minimum > 0;
+    if (!any)
+        return;
+    system = property(s->plugin, CFSTR("IOHWControls"), CFArrayGetTypeID());
+    told = property(s->fcu, CFSTR("control-info"), CFArrayGetTypeID());
+    for (i = 0; i < s->count; i++) {
+        const sensor *n = &s->list[i];
+        long target = n->minimum > 0 ? wanted(system, n) : -1;
+        if (target >= 0 && (long)target_in(told, n->id) != target)
+            tell(s->fcu, n->id, target);
+    }
+    if (system)
+        CFRelease(system);
+    if (told)
+        CFRelease(told);
+}
+
 void sensors_restart(sensors *s)
 {
     int i;
@@ -386,6 +643,9 @@ void sensors_restart(sensors *s)
 void sensors_close(sensors *s)
 {
     int i;
+    for (i = 0; i < s->count; i++)
+        if (s->list[i].minimum > 0)
+            sensors_minimum(s, &s->list[i], 0);
     for (i = 0; i < s->count; i++)
         if (s->list[i].service)
             IOObjectRelease(s->list[i].service);
@@ -403,6 +663,13 @@ const char *sensors_format(sensor_kind kind, double value, char *out, unsigned l
     case FAN:         snprintf(out, size, "%.0f rpm", value); break;
     case POWER:       snprintf(out, size, "%.1f W", value); break;
     case CURRENT:     snprintf(out, size, "%.1f A", value); break;
+    case SPEED:
+        if (value >= 1000)
+            snprintf(out, size, "%.2f GHz", value / 1000);
+        else
+            snprintf(out, size, "%.0f MHz", value);
+        break;
+    case MULTIPLIER:  snprintf(out, size, "%g\xc3\x97", value); break;
     default:          snprintf(out, size, "%.2f V", value); break;
     }
     return out;

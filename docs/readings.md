@@ -24,7 +24,29 @@ One fan takes 4.5 ms, a sensor 4 to 11.
 
 **Careful if you change this:** the same call on `AppleFCU` with a `target-value` and
 without `force-update` *sets the fan*, and no administrator rights are needed for
-it. This program never sends a target.
+it. Only the minimum speeds use that.
+
+## Minimum fan speeds
+
+The thermal plugin keeps what the system wants for a fan in `IOHWControls`, apart from
+what the controller was told, `target-value` in `control-info`. So the system's wish
+stays known while a fan turns faster. The program sends the higher one of that wish and
+the chosen minimum, never less than the system wants.
+
+The system sends a new target whenever its wish changes, for the processors' fans up to
+once a second. The program therefore looks four times a second and raises the target
+again if needed. In between a fan hardly slows down.
+
+*Automatic*, quitting and a plain `kill` send the system's own wish. If the program
+crashes or is stopped with `kill -9`, a fan stays at its last speed until the system's wish for it changes,
+at the latest until a restart.
+
+*Restore Default Fan Curve* and `--default-fans` do the same for every fan, also those
+this program did not set, and then compare what the controller was told with what the
+system wants.
+
+The plugin also takes a `force-control-target-value`. That would shut out the system's
+own control of the fan, heat or not, so it is not used.
 
 ## Processor temperatures
 
@@ -35,6 +57,25 @@ little on the tested Mac.
 
 The limit comes from the same place. For the tested 1.8 GHz processors the plugin
 aims at 63 °C and allows 65.
+
+## Processor clock
+
+| Value | Where it comes from |
+|---|---|
+| Processor cores | timed: a chain of additions, each of which takes a PowerPC 970 two cycles. Half a millisecond, every 2 seconds |
+| Cores to bus | `hw.cpufrequency` divided by `hw.busfrequency`, as the firmware set them |
+| Cores to clock chip | rated speed divided by the output of the CY28508 clock chip, from the N and M in the firmware's command for full speed. Only shown if it is a whole number |
+| Processor bus, clock chip | the timed speed divided by these multipliers |
+
+No property shows the present speed: `hw.cpufrequency` and the plugin's *Clock Slew*
+stayed the same while the processors went from 1.80 to 1.31 GHz.
+
+- All processors hang on the same clock chip, so there is one speed for all of them.
+- The speed is what the processors run at in that half millisecond. With *Automatic*
+  in Energy Saver it changes all the time.
+- The multipliers are fixed in the hardware. The system slows the clock chip down, and
+  the cores and the bus follow.
+- The timing is right to about 0.2 %: 1.805 GHz for a rated 1.8.
 
 ## What to know about single values
 

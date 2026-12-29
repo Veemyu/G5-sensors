@@ -1,7 +1,7 @@
 # G5 Sensors
 
-Every temperature, fan, power, current and voltage a Power Mac G5 measures, in the
-menu bar of Mac OS X 10.4 Tiger. Native PowerPC, C99 and Cocoa, no dependencies.
+Every temperature, fan, power, current and voltage a Power Mac G5 measures, and the
+speed its processors really run at, in the menu bar of Mac OS X 10.4 Tiger. Native PowerPC, C99 and Cocoa, no dependencies.
 
 ```
                                                     A 59°  B 55°
@@ -19,17 +19,26 @@ menu bar of Mac OS X 10.4 Tiger. Native PowerPC, C99 and Cocoa, no dependencies.
   ...
 ```
 
-The menu, with both processors busy; power, currents and voltages follow below.
+The menu, with both processors busy; power, currents, voltages, the processor clock
+and its multipliers follow below.
 
 - **Real fan speeds.** The I/O Registry shows a fan's speed at startup, or the speed
   the system asks for. This program has the fan controller measure.
 - **Calibrated processor temperatures**, the same ones the system controls its fans
   by.
+- **Real processor speed.** Mac OS X always reports the rated speed. This program times
+  the processor, so you see it step down when idle: 1.80 GHz to 1.31 on the tested Mac.
+  With it come the speed of the bus and of the clock chip, and the multipliers.
+- **Minimum fan speeds.** *Fan Speeds* in the menu lets each fan turn at least as fast
+  as you choose. The system can still go higher, never lower, so this cannot make
+  the Mac hotter. *Automatic* and quitting give the fan back.
+- **Restore Default Fan Curve** in the menu gives every fan back to the system at once,
+  also one that another program set, and checks that it worked.
 - Lowest and highest value of everything since the start.
 - A click on a line puts its value into the menu bar, or takes it out. It
   remembers which.
 - A processor's temperature turns red at the limit Apple set for it.
-- **It only reads.** It never sets a fan, and it needs no administrator rights.
+- It needs no administrator rights, and changes nothing until you choose a minimum.
 
 ## Which Macs
 
@@ -58,6 +67,13 @@ All values once:
 "G5 Sensors.app/Contents/MacOS/G5 Sensors" --print
 ```
 
+All fans back to the system's own control. Quit the program first, or it sets its
+minimums again:
+
+```bash
+"G5 Sensors.app/Contents/MacOS/G5 Sensors" --default-fans
+```
+
 A line of values every 10 seconds, separated by tabs, for a spreadsheet:
 
 ```bash
@@ -71,5 +87,5 @@ to be careful with.
 
 ## License
 
-[MIT](LICENSE). Not affiliated with Apple. Without any warranty: it reads the same
+[MIT](LICENSE). Not affiliated with Apple. Without any warranty: it uses the same
 drivers that control the cooling, so use it at your own risk.
