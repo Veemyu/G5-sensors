@@ -395,10 +395,10 @@ static double system_speed(const char *name)
     return size == 8 ? *(uint64_t *)(void *)raw / 1e6 : 0;
 }
 
-/* What the clock chip sends the processors at full speed, in MHz; 0 if unknown.
- * The firmware's command for full speed ends with the chip's N and M, and its data
- * sheet says: crystal * 26.823 * N / M, here divided by 3. */
-static double clock_chip(void)
+/* The clock chip's VCO at full speed, in MHz; 0 if unknown. The firmware's command
+ * for full speed ends with the chip's N and M, and its data sheet says: crystal *
+ * 26.823 * N / M. */
+static double clock_vco(void)
 {
     io_iterator_t chips = 0;
     io_service_t chip;
@@ -415,7 +415,7 @@ static double clock_chip(void)
                 !memcmp(CFDataGetBytePtr(model), "cy28508", 8)) {
             const UInt8 *end = CFDataGetBytePtr(command) + size;
             if (end[-1])
-                speed = 14.31818 * 26.823 / 3 * end[-2] / end[-1];
+                speed = 14.31818 * 26.823 * end[-2] / end[-1];
         }
         if (model)
             CFRelease(model);
@@ -451,7 +451,8 @@ enum { CORE = -1, BUS = -2, REFERENCE = -3 };
 static void add_clocks(sensors *s)
 {
     double core = system_speed("hw.cpufrequency"), bus = system_speed("hw.busfrequency");
-    double chip = clock_chip(), whole;
+    double vco = clock_vco(), ratio, multiplier;
+    int divider;
 
     if (core <= 0 || core_speed() <= 0)
         return;
@@ -461,12 +462,19 @@ static void add_clocks(sensors *s)
         add_clock(s, SPEED, BUS, "Processor bus", "Bus", bus);
         add_clock(s, MULTIPLIER, BUS, "Cores to bus", "Bus", -1);
     }
-    /* Only believed if it comes out as a whole number. */
-    whole = chip > 0 ? (double)(long)(core / chip + 0.5) : 0;
-    if (whole >= 1 && core / chip > whole * 0.99 && core / chip < whole * 1.01) {
-        s->reference = whole;
-        add_clock(s, SPEED, REFERENCE, "Clock chip", "Clock", core / whole);
-        add_clock(s, MULTIPLIER, REFERENCE, "Cores to clock chip", "Clock", -1);
+    /* The chip divides its VCO by 3 or 2, a register that cannot be read from here.
+     * The processors multiply the result by 6 or 8 (Apple's Developer Note), so the
+     * divider is the one that gives such a multiplier: 1.8 GHz is VCO 676 / 3 x 8;
+     * the firmware's entry for 2.0 GHz only fits VCO 500 / 2 x 8 (not seen on one). */
+    for (divider = 3; vco > 0 && divider >= 2 && !s->reference; divider--) {
+        ratio = core * divider / vco;
+        multiplier = (double)(long)(ratio + 0.5);
+        if ((multiplier == 6 || multiplier == 8) && ratio > multiplier * 0.99 &&
+                ratio < multiplier * 1.01) {
+            s->reference = multiplier;
+            add_clock(s, SPEED, REFERENCE, "Clock chip", "Clock", core / multiplier);
+            add_clock(s, MULTIPLIER, REFERENCE, "Cores to clock chip", "Clock", -1);
+        }
     }
 }
 

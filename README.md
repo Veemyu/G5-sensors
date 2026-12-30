@@ -26,9 +26,10 @@ and its multipliers follow below.
   the system asks for. This program has the fan controller measure.
 - **Calibrated processor temperatures**, the same ones the system controls its fans
   by.
-- **Real processor speed.** Mac OS X always reports the rated speed. This program times
-  the processor, so you see it step down when idle: 1.80 GHz to 1.31 on the tested Mac.
-  With it come the speed of the bus and of the clock chip, and the multipliers.
+- **Real processor speed.** Mac OS X only knows the speed the firmware gave it. This
+  program times the processor, so you see it step down when idle: 1.80 GHz to 1.31 on
+  the tested Mac. With it come the speed of the bus and of the clock chip, and the
+  multipliers.
 - **Minimum fan speeds.** *Fan Speeds* in the menu lets each fan turn at least as fast
   as you choose. The system can still go higher, never lower, so this cannot make
   the Mac hotter. *Automatic* and quitting give the fan back.
@@ -44,7 +45,8 @@ and its multipliers follow below.
 
 | Mac | State |
 |---|---|
-| PowerMac7,2 (2003), 10.4.11 | tested, with two 1.8 GHz processors |
+| PowerMac7,2 (2003), 10.4.11 | tested, with two 1.8 GHz processors, also overclocked to 1.9, 2.0 and 2.05 GHz ([g5-oc](https://github.com/Veemyu/g5-oc)) |
+| PowerMac7,2 with 2.0 GHz processors | may work; the clock chip is taken to divide by 2 there, not tested |
 | PowerMac7,3 and Xserve G5 | same fan controller, may work, not tested |
 | Later G5s, iMac G5 | another fan controller, fans will be missing |
 
